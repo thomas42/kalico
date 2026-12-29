@@ -1744,7 +1744,8 @@ This starts a tool that calibrates the sensor resonance frequencies to correspon
 heights. The tool will take a couple of minutes to complete. After
 completion, use the SAVE_CONFIG command to store the results in the
 printer.cfg file. The reference probe defaults to `manual`; use `PROBE` to
-select another probe.
+select another probe. A linked [temperature_probe](#temperature_probe)
+also records the coil temperature during the height sweep.
 
 #### LDC_CALIBRATE_DRIVE_CURRENT
 `LDC_CALIBRATE_DRIVE_CURRENT CHIP=<config_name>` This tool will
@@ -1754,6 +1755,43 @@ about 20mm above the bed surface. Run this command to determine an
 appropriate DRIVE_CURRENT for the sensor. After running this command
 use the SAVE_CONFIG command to store that new setting in the
 printer.cfg config file.
+
+### [temperature_probe]
+
+#### TEMPERATURE_PROBE_CALIBRATE
+
+`TEMPERATURE_PROBE_CALIBRATE PROBE=<name> TARGET=<coil_temp> [STEP=2]`
+fits the temperature drift of a [configured coil](Config_Reference.md#temperature_probe).
+The procedure uses Kalico's manual nozzle reference. It supports
+`MANUAL_METHOD=manual` only. Keep the printer under supervision throughout.
+
+1. With the sensor linked, run `PROBE_EDDY_CURRENT_CALIBRATE CHIP=<name> PROBE=manual`
+   and `SAVE_CONFIG`. This associates the height curve with a coil temperature.
+   Home all axes again. Verify clearance at both the nozzle and coil positions.
+2. Start with a cool bed and coil. Stabilize the clean, empty nozzle at a
+   consistent temperature. Choose a reachable **coil** temperature for
+   `TARGET`. The bed and hotend have separate optional settings.
+3. Use `TESTZ` and `ACCEPT` for each paper test. Each acceptance moves
+   the coil over the reference and samples nine heights from 0.05 to
+   4.05 mm. After the first sweep, start bed heating manually if
+   `calibration_bed_temp` is unset. Leave the axes in place while waiting.
+4. At each `STEP` increase (minimum 1 °C) or at the target, the nozzle
+   returns for another paper test. During a temperature wait use
+   `TEMPERATURE_PROBE_NEXT` to sample early or `TEMPERATURE_PROBE_COMPLETE`
+   to finish. A fit needs at least three distinct temperatures.
+5. After a successful fit, run `SAVE_CONFIG` to activate it on restart.
+   `ABORT` cancels a prompt or temperature wait and discards the run.
+   The calibration turns off the heaters it started on completion or
+   cancellation. Manually started heaters remain under operator control.
+
+#### TEMPERATURE_PROBE_ENABLE
+
+`TEMPERATURE_PROBE_ENABLE PROBE=<name> ENABLE=<0|1>` changes compensation
+until restart. It starts enabled when the reference temperature and
+valid drift data are both present. The correction applies to the homing
+threshold, point measurements and rapid scans. Raw frequencies are
+preserved. Compare repeated measurements at the same XY and check
+nozzle clearance separately as the printer warms.
 
 ### [pwm_cycle_time]
 

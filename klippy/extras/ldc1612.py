@@ -201,6 +201,12 @@ class LDC1612:
         return self.data_rate
 
     # Homing
+    def check_home_frequency(self, freq):
+        # A zero threshold disables homing. Readings are 28-bit, strictly
+        # greater than the threshold at the point of triggering.
+        if not 0.5 <= freq / self.freq_conv < 0x0FFFFFFF - 0.5:
+            raise self.printer.command_error("Invalid LDC1612 homing frequency")
+
     def setup_home(
         self, print_time, trigger_freq, trsync_oid, hit_reason, err_reason
     ):

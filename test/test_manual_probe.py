@@ -11,6 +11,7 @@ from klippy.extras import manual_probe as manual_probe_module
 from klippy.extras.manual_probe import ManualProbe
 from klippy.extras.probe import PrinterProbe, ProbeList, ProbePointsHelper
 from klippy.extras.probe_eddy_current import EddyCalibration
+from klippy.extras.temperature_probe import TemperatureProbe
 from klippy.gcode import CommandError, GCodeDispatch
 from klippy.reactor import Reactor
 
@@ -385,8 +386,7 @@ def test_calibration_selects_manual_by_default_and_normalizes_reference(
         )
         handler = manual.cmd_Z_ENDSTOP_CALIBRATE
     else:
-        eddy = EddyCalibration.__new__(EddyCalibration)
-        eddy.printer = printer
+        eddy = EddyCalibration(config.getsection("probe_eddy_current eddy"))
         eddy.post_manual_probe = results.append
         handler = eddy.cmd_EDDY_CALIBRATE
     gcode.register_command("CALIBRATE_TEST", handler)
@@ -467,3 +467,220 @@ def test_probe_calibration_uses_registered_reference_probe(context):
     gcode.run_script("CALIBRATE_TEST REFERENCE_PROBE=touch_reference")
     assert contacts == [(110.0, 55.0), (110.0, 55.0)]
     assert saved == [("probe target", "z_offset", "2.000")]
+
+
+@pytest.fixture
+def thermal_eddy(context):
+    printer, config, _, _, _ = context
+    toolhead = printer.lookup_object("toolhead")
+    toolhead.position[:] = [100.0, 100.0, 5.0, 0.0]
+    saved = {}
+    printer.add_object(
+        "configfile",
+        SimpleNamespace(
+            set=lambda section, key, value: saved.update({key: value})
+        ),
+    )
+    adc = SimpleNamespace(
+        setup_minmax=lambda *args: None,
+        setup_callback=lambda cb: setattr(adc, "update", cb),
+    )
+    heaters = SimpleNamespace(
+        setup_sensor=lambda config: adc, register_sensor=lambda *args: None
+    )
+    printer.add_object("heaters", heaters)
+    config.fileconfig.read_dict(
+        {
+            "probe_eddy_current coil": {
+                "calibrate": "0.05:3300000,1:3200000,5:3000000"
+            },
+            "temperature_probe coil": {"calibration_temp": "20"},
+        }
+    )
+    cal = EddyCalibration(config.getsection("probe_eddy_current coil"))
+    cal.pprobe = SimpleNamespace(
+        get_offsets=lambda: (0.0, 25.25, 2.5), speed=5.0, lift_speed=10.0
+    )
+    eddy = SimpleNamespace(
+        calibration=cal,
+        register_drift_compensation=cal.register_drift_compensation,
+        add_client=lambda cb: setattr(eddy, "sample", cb),
+    )
+    printer.add_object(cal.name, eddy)
+    sensor = TemperatureProbe(config.getsection("temperature_probe coil"))
+    adc.update(0.0, 20.0)
+    # Emit one raw frequency inside each real measurement window.
+    clock = 0.0
+    positions = []
+
+    def dwell(seconds):
+        nonlocal clock
+        if seconds == 0.2:
+            x, y, z = toolhead.get_position()[:3]
+            positions.append((x, y, z))
+            freq = 3300000 - 40000 * z + 50 * sensor.last_temp
+            eddy.sample({"data": [(clock + 0.1, freq, 0.0)]})
+        clock += seconds
+
+    toolhead.dwell = dwell
+    toolhead.wait_moves = lambda: None
+    toolhead.get_last_move_time = lambda: clock
+    return sensor, positions, saved
+
+
+def test_eddy_reference_temperature_is_pending_until_reload(
+    context, thermal_eddy
+):
+    _, _, _, gcode, _ = context
+    sensor, positions, saved = thermal_eddy
+    sensor.sensor.update(2.0, 24.0)
+    errors = run_interactive(
+        context,
+        "PROBE_EDDY_CURRENT_CALIBRATE CHIP=coil PROBE=manual",
+        lambda: gcode.run_script("TESTZ Z=-5\nACCEPT"),
+    )
+    assert not errors
+    assert len(positions) == 101
+    assert float(saved["calibration_temp"]) == 24.0
+    assert sensor.cal_helper.cal_temp == 20.0
+    assert saved["calibrate"].strip().startswith("0.050000:")
+
+
+def test_eddy_failed_height_sweep_leaves_reference_alone(context, thermal_eddy):
+    printer, _, _, gcode, _ = context
+    sensor, _, saved = thermal_eddy
+    printer.lookup_object("toolhead").dwell = lambda seconds: None
+    errors = run_interactive(
+        context,
+        "PROBE_EDDY_CURRENT_CALIBRATE CHIP=coil",
+        lambda: gcode.run_script("TESTZ Z=-5\nACCEPT"),
+    )
+    assert "incomplete sensor data" in errors[0]
+    assert not sensor.eddy.sample({"data": []})
+    assert not saved
+
+
+def test_eddy_drift_requires_fresh_coil_temperature(context, thermal_eddy):
+    _, _, _, gcode, _ = context
+    sensor, positions, saved = thermal_eddy
+    sensor.sensor.update(1.0, 22.0)
+    assert sensor.get_status()["temperature"] == 21.0
+    sensor.last_update -= 10.0
+    with pytest.raises(CommandError, match="temperature"):
+        gcode.run_script("TEMPERATURE_PROBE_CALIBRATE PROBE=coil TARGET=30")
+    assert not positions and not saved and not sensor.in_calibration
+
+
+def test_eddy_heating_interruption(context, thermal_eddy):
+    printer, _, _, gcode, _ = context
+    sensor, positions, saved = thermal_eddy
+    sensor.cal_extruder_temp = 150.0
+    toolhead = printer.lookup_object("toolhead")
+    toolhead.get_extruder = lambda: SimpleNamespace(get_name=lambda: "extruder")
+    targets = []
+
+    def interrupt(heater, temp, wait, gcmd):
+        assert wait and toolhead.position[2] == sensor.cal_extruder_z
+        heater.set_temp(temp)
+        raise CommandError("Interrupted")
+
+    heaters = printer.lookup_object("heaters")
+    heaters.lookup_heater = lambda name: SimpleNamespace(
+        check_not_calibrating=lambda: None, set_temp=targets.append
+    )
+    heaters.set_temperature = interrupt
+    with pytest.raises(CommandError, match="Interrupted"):
+        gcode.run_script("TEMPERATURE_PROBE_CALIBRATE PROBE=coil TARGET=30")
+    assert targets == [150.0, 0.0]
+    assert not positions and not saved and not sensor.in_calibration
+
+
+@pytest.mark.parametrize("finish_early", [False, True])
+def test_eddy_drift_manual_references(context, thermal_eddy, finish_early):
+    printer, _, _, gcode, reactor = context
+    sensor, positions, saved = thermal_eddy
+    toolhead = printer.lookup_object("toolhead")
+
+    def advance(eventtime):
+        assert "TEMPERATURE_PROBE_NEXT" in gcode.ready_gcode_handlers
+        count = len(positions) // 9
+        if count == 3:
+            gcode.run_script("TEMPERATURE_PROBE_COMPLETE")
+        else:
+            # The last step is shorter because we overshoot the first.
+            sensor.sensor.update(count * 2.0, 22.5 if count == 1 else 24.0)
+            if finish_early:
+                gcode.run_script("TEMPERATURE_PROBE_NEXT")
+
+    def accept():
+        assert sensor.get_status()["in_calibration"]
+        assert toolhead.position[:2] == [100.0, 100.0]
+        gcode.run_script(f"TESTZ Z=-{toolhead.position[2]}\nACCEPT")
+        if len(positions) < 18 or finish_early:
+            reactor.register_callback(advance)
+
+    target = 32 if finish_early else 24
+    errors = run_interactive(
+        context,
+        f"TEMPERATURE_PROBE_CALIBRATE PROBE=coil TARGET={target}",
+        accept,
+    )
+    assert not errors
+    assert len(positions) == 27
+    for i, pos in enumerate(positions):
+        assert pos == pytest.approx((100.0, 74.75, 0.05 + 0.5 * (i % 9)))
+    assert len(saved["drift_calibration"].strip().splitlines()) == 9
+    assert saved["drift_calibration_min_temp"] == 20.0
+    assert not sensor.get_status()["in_calibration"]
+    assert not sensor.get_status()["compensation_enabled"]
+    assert "TEMPERATURE_PROBE_NEXT" not in gcode.ready_gcode_handlers
+
+
+@pytest.mark.parametrize("when", ["manual", "idle", "waiting", "lost_home"])
+def test_eddy_drift_aborts_cleanly(context, thermal_eddy, when):
+    printer, _, _, gcode, reactor = context
+    sensor, positions, saved = thermal_eddy
+    sensor.cal_bed_temp = 85.0
+    targets = []
+    heaters = printer.lookup_object("heaters")
+    heaters.lookup_heater = lambda name: SimpleNamespace(
+        check_not_calibrating=lambda: None, set_temp=targets.append
+    )
+    heaters.set_temperature = lambda heater, temp, **kwargs: targets.append(
+        temp
+    )
+
+    def stop(eventtime):
+        if when == "lost_home":
+            printer.lookup_object("toolhead").get_status = lambda t: {
+                "homed_axes": ""
+            }
+            gcode.run_script("TEMPERATURE_PROBE_NEXT")
+        else:
+            gcode.run_script("ABORT")
+
+    def interact():
+        if when == "manual":
+            gcode.run_script("ABORT")
+        elif when == "idle":
+            printer.send_event("idle_timeout:idle")
+        else:
+            gcode.run_script("TESTZ Z=-5\nACCEPT")
+            reactor.register_callback(stop)
+
+    errors = run_interactive(
+        context, "TEMPERATURE_PROBE_CALIBRATE PROBE=coil TARGET=30", interact
+    )
+    assert len(errors) == 1
+    assert ("homed" if when == "lost_home" else "aborted") in errors[0]
+    assert len(positions) == (0 if when in ("manual", "idle") else 9)
+    assert targets == ([] if when in ("manual", "idle") else [85.0, 0.0])
+    assert not saved
+    assert not sensor.in_calibration
+    for name in (
+        "ACCEPT",
+        "ABORT",
+        "TEMPERATURE_PROBE_COMPLETE",
+        "TEMPERATURE_PROBE_NEXT",
+    ):
+        assert name not in gcode.ready_gcode_handlers

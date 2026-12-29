@@ -2937,6 +2937,50 @@ sensor_type: ldc1612
 #   See the "probe" section for information on these parameters.
 ```
 
+### [temperature_probe]
+
+Use the thermistor on the coil to compensate an eddy probe for thermal
+drift. Give both sections the same name. An unmatched sensor reports
+temperature only. See the [calibration procedure](G-Codes.md#temperature_probe)
+and [status fields](Status_Reference.md#temperature_probe).
+
+```
+[temperature_probe my_eddy_probe]
+sensor_type:
+sensor_pin:
+#min_temp:
+#max_temp:
+#   See the temperature_sensor section for the coil sensor settings.
+#smooth_time: 2.0
+#   Smoothing time in seconds.
+#speed:
+#   XY speed in mm/s. Defaults to the faster of probe speed and lift speed.
+#horizontal_move_z: 2.0
+#   Relative lift before switching between nozzle and coil.
+#resting_z: 0.4
+#   Nozzle height above the last manual reference while waiting, in mm.
+#calibration_position:
+#   Optional nozzle X,Y,Z for the first manual measurement. Without it
+#   the current XY is used. Check that the coil can reach the same spot.
+#calibration_extruder_temp:
+#extruder_heating_z: 50.0
+#   Optionally heat the active extruder at this absolute Z before the
+#   first manual measurement. Without calibration_position the first
+#   prompt starts at the heating height.
+#calibration_bed_temp:
+#   Optionally start heating the bed after the first sample. Both
+#   heater targets default to unset. Configured targets must exceed 50 C.
+#max_validation_temp: 60.0
+#   Upper coil temperature in C for checking that curves stay ordered.
+#   Use a value covering the expected operating range.
+#calibration_temp:
+#drift_calibration_min_temp:
+#drift_calibration:
+#   SAVE_CONFIG stores the reference coil temperature, the lowest
+#   sampled temperature and nine rows of coefficients (a, b, c).
+#   Each row models frequency as a + b*T + c*T*T at a fixed height.
+```
+
 ### [axis_twist_compensation]
 
 Compensates position-dependent probe errors using a two-dimensional mesh.

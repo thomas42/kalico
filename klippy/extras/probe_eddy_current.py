@@ -17,6 +17,7 @@ class EddyCalibration:
         self.printer = config.get_printer()
         self.name = config.get_name()
         self.pprobe: probe.PrinterProbe | None = None
+        self.drift_comp = None
         # Current calibration data
         self.cal_freqs = []
         self.cal_zpos = []
@@ -48,8 +49,33 @@ class EddyCalibration:
         self.cal_freqs = [c[0] for c in cal]
         self.cal_zpos = [c[1] for c in cal]
 
+    def register_drift_compensation(self, comp):
+        self.drift_comp = comp
+
+    def check_probe_ready(self, require_temperature=False):
+        if self.drift_comp is None:
+            return
+        if self.drift_comp.calibration_samples is not None:
+            raise self.printer.command_error(
+                "Probe drift calibration in progress"
+            )
+        if require_temperature or self.drift_comp.is_enabled():
+            self.drift_comp.get_temperature()
+
     def apply_calibration(self, samples):
-        for i, (samp_time, freq, dummy_z) in enumerate(samples):
+        comp = self.drift_comp
+        temp = None
+        if comp and comp.is_enabled():
+            try:
+                temp = comp.get_temperature()
+            except self.printer.command_error:
+                # Keep the raw stream alive. Probing rejects invalid distances.
+                samples[:] = [(t, f, 99.9) for t, f, _ in samples]
+                return
+        for i, (samp_time, raw_freq, dummy_z) in enumerate(samples):
+            freq = (
+                raw_freq if temp is None else comp.adjust_freq(raw_freq, temp)
+            )
             pos = bisect.bisect(self.cal_freqs, freq)
             if pos >= len(self.cal_zpos):
                 zpos = -99.9
@@ -64,7 +90,8 @@ class EddyCalibration:
                 gain = (this_zpos - prev_zpos) / (this_freq - prev_freq)
                 offset = prev_zpos - prev_freq * gain
                 zpos = freq * gain + offset
-            samples[i] = (samp_time, freq, round(zpos, 6))
+            # Raw frequency is also used to fit the height and drift curves.
+            samples[i] = (samp_time, raw_freq, round(zpos, 6))
 
     def height_to_freq(self, height):
         # XXX - could optimize lookup
@@ -81,13 +108,12 @@ class EddyCalibration:
         prev_zpos = rev_zpos[pos - 1]
         gain = (this_freq - prev_freq) / (this_zpos - prev_zpos)
         offset = prev_freq - prev_zpos * gain
-        return height * gain + offset
+        freq = height * gain + offset
+        if self.drift_comp is not None:
+            return self.drift_comp.unadjust_freq(freq)
+        return freq
 
-    def do_calibration_moves(self, move_speed):
-        toolhead = self.printer.lookup_object("toolhead")
-        kin = toolhead.get_kinematics()
-        move = toolhead.manual_move
-        # Start data collection
+    def do_calibration_moves(self, move_speed, samp_dist=0.040):
         msgs = []
         is_finished = False
 
@@ -98,14 +124,34 @@ class EddyCalibration:
             return True
 
         self.printer.lookup_object(self.name).add_client(handle_batch)
+        try:
+            times = self._sweep(move_speed, samp_dist)
+        finally:
+            is_finished = True
+        # Correlate query responses
+        cal = {}
+        step = 0
+        for msg in msgs:
+            for query_time, freq, old_z in msg["data"]:
+                while step < len(times) and query_time > times[step][1]:
+                    step += 1
+                if step < len(times) and query_time >= times[step][0]:
+                    cal.setdefault(times[step][2], []).append(freq)
+        if len(cal) != len(times):
+            raise self.printer.command_error(
+                "Failed calibration - incomplete sensor data"
+            )
+        return cal
+
+    def _sweep(self, move_speed, samp_dist):
+        toolhead = self.printer.lookup_object("toolhead")
+        kin = toolhead.get_kinematics()
+        move = toolhead.manual_move
         toolhead.dwell(1.0)
-        # Move to each 40um position
-        max_z = 4.0
-        samp_dist = 0.040
-        req_zpos = [i * samp_dist for i in range(int(max_z / samp_dist) + 1)]
         start_pos = toolhead.get_position()
         times = []
-        for zpos in req_zpos:
+        for i in range(round(4.0 / samp_dist) + 1):
+            zpos = i * samp_dist
             # Move to next position (always descending to reduce backlash)
             hop_pos = list(start_pos)
             hop_pos[2] += zpos + 0.500
@@ -127,23 +173,7 @@ class EddyCalibration:
             times.append((start_query_time, end_query_time, kin_pos[2]))
         toolhead.dwell(1.0)
         toolhead.wait_moves()
-        # Finish data collection
-        is_finished = True
-        # Correlate query responses
-        cal = {}
-        step = 0
-        for msg in msgs:
-            for query_time, freq, old_z in msg["data"]:
-                # Add to step tracking
-                while step < len(times) and query_time > times[step][1]:
-                    step += 1
-                if step < len(times) and query_time >= times[step][0]:
-                    cal.setdefault(times[step][2], []).append(freq)
-        if len(cal) != len(times):
-            raise self.printer.command_error(
-                "Failed calibration - incomplete sensor data"
-            )
-        return cal
+        return times
 
     def calc_freqs(self, meas):
         total_count = total_variance = 0
@@ -161,13 +191,14 @@ class EddyCalibration:
             # Manual Probe was aborted
             return
         curpos = list(kin_pos)
-        move = self.printer.lookup_object("toolhead").manual_move
+        toolhead = self.printer.lookup_object("toolhead")
+        move = toolhead.manual_move
         # Move away from the bed
         probe_calibrate_z = curpos[2]
         curpos[2] += 5.0
         move(curpos, self.probe_speed)
         # Move sensor over nozzle position
-        x_offset, y_offset, z_offset = self.pprobe.get_offsets()
+        x_offset, y_offset, _ = self.pprobe.get_offsets()
         curpos[0] -= x_offset
         curpos[1] -= y_offset
         move(curpos, self.probe_speed)
@@ -175,36 +206,41 @@ class EddyCalibration:
         curpos[2] -= 5.0 - 0.050
         move(curpos, self.probe_speed)
         # Perform calibration movement and capture
+        if self.drift_comp is not None:
+            toolhead.wait_moves()
+            start_temp = self.drift_comp.get_temperature()
         cal = self.do_calibration_moves(self.probe_speed)
         # Calculate each sample position average and variance
         positions, std, total = self.calc_freqs(cal)
         last_freq = 0.0
-        for pos, freq in reversed(sorted(positions.items())):
-            if freq <= last_freq:
+        for pos, freq in sorted(positions.items(), reverse=True):
+            if not math.isfinite(freq) or freq <= last_freq:
                 raise self.printer.command_error(
                     "Failed calibration - frequency not increasing each step"
                 )
             last_freq = freq
-        gcode = self.printer.lookup_object("gcode")
-        gcode.respond_info(
-            "probe_eddy_current: stddev=%.3f in %d queries\n"
-            "The SAVE_CONFIG command will update the printer config file\n"
-            "and restart the printer." % (std, total)
-        )
         # Save results
         cal_contents = []
         for i, (pos, freq) in enumerate(sorted(positions.items())):
             if not i % 3:
                 cal_contents.append("\n")
-            cal_contents.append("%.6f:%.3f" % (pos - probe_calibrate_z, freq))
+            cal_contents.append(f"{pos - probe_calibrate_z:.6f}:{freq:.3f}")
             cal_contents.append(",")
         cal_contents.pop()
         configfile = self.printer.lookup_object("configfile")
+        if self.drift_comp is not None:
+            self.drift_comp.note_z_calibration_finish(start_temp)
         configfile.set(self.name, "calibrate", "".join(cal_contents))
+        self.printer.lookup_object("gcode").respond_info(
+            f"probe_eddy_current: stddev={std:.3f} in {total} queries\n"
+            "The SAVE_CONFIG command will update the printer config file\n"
+            "and restart the printer."
+        )
 
     cmd_EDDY_CALIBRATE_help = "Calibrate eddy current probe"
 
     def cmd_EDDY_CALIBRATE(self, gcmd):
+        self.check_probe_ready(require_temperature=True)
         self.probe_speed = gcmd.get_float("PROBE_SPEED", 5.0, above=0.0)
         self.printer.lookup_object("manual_probe").verify_no_manual_probe()
         reference = probe.ProbeList.get_list(self.printer).get_command_probe(
@@ -321,8 +357,11 @@ class EddyEndstopWrapper:
         self, print_time, sample_time, sample_count, rest_time, triggered=True
     ):
         self._trigger_time = 0.0
-        self._start_measurements(is_home=True)
+        self._calibration.check_probe_ready()
         trigger_freq = self._calibration.height_to_freq(self._z_offset)
+        if hasattr(self._sensor_helper, "check_home_frequency"):
+            self._sensor_helper.check_home_frequency(trigger_freq)
+        self._start_measurements(is_home=True)
         trigger_completion = self._dispatch.start(print_time)
         self._sensor_helper.setup_home(
             print_time,
@@ -348,6 +387,7 @@ class EddyEndstopWrapper:
             return 0.0
         if self._mcu.is_fileoutput():
             return home_end_time
+        self._calibration.check_probe_ready()
         self._trigger_time = trigger_time
         return trigger_time
 
@@ -388,6 +428,10 @@ class EddyEndstopWrapper:
                 continue
             for time, freq, z in data:
                 if time >= start_time and time <= end_time:
+                    if not abs(z) < 99.0:
+                        raise self._printer.command_error(
+                            "Invalid eddy probe distance or temperature"
+                        )
                     samp_sum += z
                     samp_count += 1
         if not samp_count:
@@ -409,6 +453,7 @@ class EddyEndstopWrapper:
             raise self._printer.command_error(
                 "Must calibrate probe_eddy_current first"
             )
+        self._calibration.check_probe_ready()
         self._start_measurements()
 
     def multi_probe_end(self, context):
@@ -438,6 +483,9 @@ class PrinterEddyProbe:
             config, self.sensor_helper, self.calibration
         )
         self.calibration.pprobe = probe.PrinterProbe(config, self.probe)
+
+    def register_drift_compensation(self, comp):
+        self.calibration.register_drift_compensation(comp)
 
     def add_client(self, cb):
         self.sensor_helper.add_client(cb)

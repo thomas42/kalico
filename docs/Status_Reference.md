@@ -608,6 +608,17 @@ objects:
 - `temperature`: The last read temperature from the sensor.
 - `target`: The target temperature for the fan.
 
+## temperature_probe
+
+A [temperature_probe](Config_Reference.md#temperature_probe) reports the
+same fields as a [temperature_sensor](#temperature_sensor) using smoothed
+coil temperatures. It also reports these values.
+
+- `in_calibration` indicates an active drift calibration.
+- `estimated_expansion` is the first manual Z reference minus the latest
+  one in mm during calibration. It returns to zero afterwards.
+- `compensation_enabled` indicates whether the drift correction is active.
+
 ## temperature_sensor
 
 The following information is available in

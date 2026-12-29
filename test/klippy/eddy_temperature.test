@@ -1,0 +1,8 @@
+# Check real sensor registration and named commands without an ADC stream.
+CONFIG eddy_temperature.cfg
+DICTIONARY atmega2560.dict
+
+TEMPERATURE_PROBE_ENABLE PROBE=eddy ENABLE=1
+TEMPERATURE_PROBE_ENABLE PROBE=eddy ENABLE=0
+G28
+PROBE
