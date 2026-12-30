@@ -127,6 +127,10 @@ class ZCalibrationHelper:
             ]
 
     def load_probe(self, probe):
+        if getattr(probe, "tap_probe", None) is probe:
+            raise self.printer.command_error(
+                "Switch calibration cannot use Eddy Tap. Use PROBE METHOD=tap HOME=Z"
+            )
         if self.samples is None:
             self.samples = probe.sample_count
         if self.tolerance is None:

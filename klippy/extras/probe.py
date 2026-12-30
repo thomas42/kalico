@@ -353,6 +353,13 @@ class sentinel:
     pass
 
 
+def get_tap_probe(selected, gcmd):
+    tap = getattr(selected, "tap_probe", None)
+    if tap is None:
+        raise gcmd.error("Selected probe does not support Eddy Tap")
+    return tap
+
+
 class ProbeList:
     @staticmethod
     def get_list(printer: Printer) -> ProbeList:
@@ -416,15 +423,22 @@ class ProbeList:
         ):
             requested_probe = "manual"
         if requested_probe is not None:
-            if requested_probe in self.probes:
-                return self.probes[requested_probe]
-            else:
+            if requested_probe not in self.probes:
                 raise gcmd.error(f"Unknown requested probe {requested_probe}")
+            probe = self.probes[requested_probe]
         else:
             probe = self.get_default_probe()
             if probe is None and default is sentinel:
                 raise gcmd.error(no_default_error)
-            return probe or default
+        if param_name == "PROBE" and requested_probe == "manual":
+            method = gcmd.get("MANUAL_METHOD", "manual").lower()
+            if method == "tap":
+                return get_tap_probe(self.get_default_probe(), gcmd)
+            if method != "manual":
+                raise gcmd.error("Unknown MANUAL_METHOD")
+        if param_name == "PROBE" and gcmd.get("METHOD", "").lower() == "tap":
+            return get_tap_probe(probe, gcmd)
+        return probe or default
 
     def get_config_probe(self, config, default=sentinel) -> PrinterProbe:
         probe_name = config.get("probe", None)
@@ -760,6 +774,10 @@ class PrinterProbe:
     def run_probe(
         self, gcmd: GCodeCommand, retry_session: Optional[RetrySession] = None
     ) -> list[float]:
+        if gcmd.get("METHOD", "").lower() == "tap":
+            tap = get_tap_probe(self, gcmd)
+            if tap is not self:
+                return tap.run_probe(gcmd, retry_session)
         self.printer.lookup_object("manual_probe").verify_no_manual_probe()
         speed = gcmd.get_float("PROBE_SPEED", self.speed, above=0.0)
         sample_count = gcmd.get_int("SAMPLES", self.sample_count, minval=1)
@@ -858,6 +876,10 @@ class PrinterProbe:
     cmd_PROBE_ACCURACY_help = "Probe Z-height accuracy at current XY position"
 
     def cmd_PROBE_ACCURACY(self, gcmd: GCodeCommand):
+        if gcmd.get("METHOD", "").lower() == "tap":
+            tap = get_tap_probe(self, gcmd)
+            if tap is not self:
+                return tap.cmd_PROBE_ACCURACY(gcmd)
         self.printer.lookup_object("manual_probe").verify_no_manual_probe()
         speed = gcmd.get_float("PROBE_SPEED", self.speed, above=0.0)
         lift_speed = self.get_lift_speed(gcmd)
@@ -915,7 +937,9 @@ class PrinterProbe:
         delta_sum = 0
         for i in range(1, len(positions)):
             delta_sum += abs(positions[i][2] - positions[i - 1][2])
-        avg_delta = delta_sum / (len(positions) - 1)
+        avg_delta = (
+            delta_sum / (len(positions) - 1) if len(positions) > 1 else 0.0
+        )
         # Show information
         decimals = 6
         gcmd.respond_info(
@@ -942,11 +966,23 @@ class PrinterProbe:
 
     def cmd_PROBE_CALIBRATE(self, gcmd):
         self.printer.lookup_object("manual_probe").verify_no_manual_probe()
+        use_tap = gcmd.get("MANUAL_METHOD", "manual").lower() == "tap"
+        if gcmd.get("METHOD", "").lower() == "tap" or (
+            use_tap and hasattr(self, "tap_probe")
+        ):
+            raise gcmd.error(
+                "Use PROBE_EDDY_CURRENT_CALIBRATE with MANUAL_METHOD=tap"
+            )
         reference = ProbeList.get_list(self.printer).get_probe(
             gcmd.get("REFERENCE_PROBE", "manual")
         )
         if reference is None:
             raise gcmd.error("No reference probe registered")
+        if use_tap:
+            reference = get_tap_probe(
+                ProbeList.get_list(self.printer).get_default_probe(), gcmd
+            )
+            reference.check_options(gcmd)
         reference_offsets = reference.get_offsets()
         # Perform initial probe
         lift_speed = self.get_lift_speed(gcmd)
@@ -965,6 +1001,8 @@ class PrinterProbe:
 
     def cmd_Z_OFFSET_APPLY_PROBE(self, gcmd):
         offset = self.gcode_move.get_status()["homing_origin"].z
+        if gcmd.get("METHOD", "").lower() == "tap":
+            return get_tap_probe(self, gcmd).apply_offset(gcmd, offset)
         configfile = self.printer.lookup_object("configfile")
         if offset == 0:
             self.gcode.respond_info("Nothing to do: Z Offset is 0")
@@ -1162,7 +1200,7 @@ class ProbePointsHelper:
         else:
             self.results.append(position)
 
-    def _lift_toolhead(self):
+    def _lift_toolhead(self, gcmd):
         toolhead = self.printer.lookup_object("toolhead")
         # Lift toolhead
         speed = self.lift_speed
@@ -1173,6 +1211,8 @@ class ProbePointsHelper:
         # use horizontal_z_clearance for inter-point moves
         if self.horizontal_z_clearance is not None and self.results:
             z_pos = toolhead.get_position()[2] + self.horizontal_z_clearance
+        if hasattr(self._active_probe, "check_start"):
+            self._active_probe.check_start(gcmd, z_pos)
         toolhead.manual_move([None, None, z_pos], speed)
 
     def _next_pos(self):
@@ -1189,7 +1229,7 @@ class ProbePointsHelper:
         self._active_retry_session.set_position(nextpos)
         return self._active_retry_session.get_probe_position()
 
-    def _move_next(self):
+    def _move_next(self, gcmd):
         toolhead = self.printer.lookup_object("toolhead")
         # Check if done probing
         done = False
@@ -1216,7 +1256,7 @@ class ProbePointsHelper:
                     )
             elif res != "retry":
                 done = True
-        self._lift_toolhead()
+        self._lift_toolhead(gcmd)
         if finalize:
             self.results = []
             if not done and self.alternate_probe_direction:
@@ -1287,7 +1327,7 @@ class ProbePointsHelper:
             with multi_probe_session(probe, ProbingContext(gcmd=gcmd)):
                 while True:
                     self._check_cancelled(gcmd)
-                    done = self._move_next()
+                    done = self._move_next(gcmd)
                     self._check_cancelled(gcmd)
                     if done:
                         break

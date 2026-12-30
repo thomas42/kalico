@@ -2916,6 +2916,13 @@ sensor_type: ldc1612
 #z_offset:
 #   The nominal distance (in mm) between the nozzle and bed that a
 #   probing attempt should stop at. This parameter must be provided.
+#tap_threshold:
+#   Drop in frequency slope (Hz/mm) used to detect nozzle contact.
+#   Set with PROBE_EDDY_CURRENT_TAP_CALIBRATE. Unset by default.
+#   Requires Tap support on the LDC1612 MCU. G28 remains contactless.
+#tap_z_offset: 0.0
+#   Fine correction in mm subtracted from the fitted Tap contact height.
+#   Independent of the contactless z_offset and height calibration.
 #i2c_address:
 #i2c_mcu:
 #i2c_bus:
@@ -2958,15 +2965,17 @@ sensor_pin:
 #horizontal_move_z: 2.0
 #   Relative lift before switching between nozzle and coil.
 #resting_z: 0.4
-#   Nozzle height above the last manual reference while waiting, in mm.
+#   Nozzle height above the last reference while waiting, in mm.
+#   Automatic Tap measurements lift again before the next approach.
 #calibration_position:
-#   Optional nozzle X,Y,Z for the first manual measurement. Without it
+#   Optional nozzle X,Y,Z for the first measurement. Without it
 #   the current XY is used. Check that the coil can reach the same spot.
+#   For MANUAL_METHOD=tap choose a starting Z between 3 and 20 mm.
 #calibration_extruder_temp:
 #extruder_heating_z: 50.0
 #   Optionally heat the active extruder at this absolute Z before the
-#   first manual measurement. Without calibration_position the first
-#   prompt starts at the heating height.
+#   first measurement. Without calibration_position the paper prompt
+#   starts at the heating height and Tap descends to Z=4 before probing.
 #calibration_bed_temp:
 #   Optionally start heating the bed after the first sample. Both
 #   heater targets default to unset. Configured targets must exceed 50 C.

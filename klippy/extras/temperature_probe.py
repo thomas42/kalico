@@ -9,6 +9,7 @@ import math
 import numpy as np
 
 from .heaters import QUELL_STALE_TIME
+from .probe import get_tap_probe
 from .temperature_sensor import PrinterSensorGeneric
 
 DRIFT_SAMPLE_COUNT = 9
@@ -327,7 +328,7 @@ class TemperatureProbe(PrinterSensorGeneric):
     def _select_action(self, gcmd):
         if gcmd.get_command() == "ACCEPT":
             gcmd.respond_info(
-                "Waiting for temperature. Use TEMPERATURE_PROBE_NEXT for a new paper test."
+                "Waiting for temperature. Use TEMPERATURE_PROBE_NEXT for a new sample."
             )
             return
         if self.action != "ABORT":
@@ -388,7 +389,7 @@ class TemperatureProbe(PrinterSensorGeneric):
             samples.append((temp, sum(data[z]) / len(data[z])))
         return temp
 
-    def _run_calibration(self, gcmd, toolhead, step, heaters):
+    def _run_calibration(self, gcmd, toolhead, step, heaters, tap=None):
         probe = self.eddy.calibration.pprobe
         speed = self.speed or max(probe.speed, probe.lift_speed)
         move = toolhead.manual_move
@@ -410,14 +411,21 @@ class TemperatureProbe(PrinterSensorGeneric):
                 gcmd,
                 wait=True,
             )
+            if self.action == "ABORT":
+                raise gcmd.error("Drift calibration aborted")
         if self.cal_pos is not None:
             move(self.cal_pos, probe.speed)
+        elif tap is not None and self.cal_extruder_temp is not None:
+            move([None, None, tap.sample_retract_dist], probe.speed)
         manual = self.printer.lookup_object("manual_probe")
         first_z = None
         while True:
             self._check_homed(toolhead)
             # Use the actual nozzle position, without automatic probe offsets.
-            zero, _ = manual.probe.probing_move(probe.speed, gcmd)
+            if tap is not None:
+                zero = tap.run_probe(gcmd)
+            else:
+                zero, _ = manual.probe.probing_move(probe.speed, gcmd)
             if self.action == "ABORT":
                 raise gcmd.error("Drift calibration aborted")
             self._check_homed(toolhead)
@@ -444,11 +452,16 @@ class TemperatureProbe(PrinterSensorGeneric):
             self._check_homed(toolhead)
             if toolhead.get_position()[:3] != rest:
                 raise gcmd.error("Toolhead moved during drift calibration")
-            move(
-                [None, None, rest_z + self.horizontal_move_z], probe.lift_speed
-            )
+            # The normal resting gap is far too short for Tap detection.
+            travel_z = rest_z + self.horizontal_move_z
+            if tap is not None:
+                travel_z = max(travel_z, zero[2] + tap.sample_retract_dist)
+            move([None, None, travel_z], probe.lift_speed)
             move(zero[:2], speed)
-            move([None, None, rest_z], probe.speed)
+            next_z = (
+                rest_z if tap is None else zero[2] + tap.sample_retract_dist
+            )
+            move([None, None, next_z], probe.speed)
 
     def _heat(self, heaters, name, temp, gcmd, wait=False):
         pheaters = self.printer.lookup_object("heaters")
@@ -466,8 +479,9 @@ class TemperatureProbe(PrinterSensorGeneric):
             raise gcmd.error("No matching eddy current probe")
         if self.in_calibration:
             raise gcmd.error("Already in probe drift calibration")
-        if gcmd.get("MANUAL_METHOD", "manual").lower() != "manual":
-            raise gcmd.error("Only MANUAL_METHOD=manual is supported")
+        method = gcmd.get("MANUAL_METHOD", "manual").lower()
+        if method not in ("manual", "tap"):
+            raise gcmd.error("Expected MANUAL_METHOD=manual or tap")
         if (
             not self.eddy.calibration.is_calibrated()
             or self.cal_helper.cal_temp < 1e-6
@@ -478,6 +492,17 @@ class TemperatureProbe(PrinterSensorGeneric):
         self.printer.lookup_object("manual_probe").verify_no_manual_probe()
         toolhead = self.printer.lookup_object("toolhead")
         self._check_homed(toolhead)
+        tap = None
+        if method == "tap":
+            tap = get_tap_probe(self.eddy.calibration.pprobe, gcmd)
+            tap.check_options(gcmd)
+            if self.cal_pos is not None:
+                start_z = self.cal_pos[2]
+            elif self.cal_extruder_temp is None:
+                start_z = toolhead.get_position()[2]
+            else:
+                start_z = tap.sample_retract_dist
+            tap.check_start(gcmd, start_z)
         current = self.cal_helper.get_temperature()
         target = gcmd.get_float("TARGET", above=current, maxval=self.max_temp)
         step = gcmd.get_float("STEP", 2.0, minval=1.0)
@@ -492,9 +517,13 @@ class TemperatureProbe(PrinterSensorGeneric):
         heaters = []
         success = False
         try:
-            self._run_calibration(gcmd, toolhead, step, heaters)
+            if tap is not None:
+                tap.drift_command = gcmd
+            self._run_calibration(gcmd, toolhead, step, heaters, tap)
             success = True
         finally:
+            if tap is not None:
+                tap.drift_command = None
             self.in_calibration = False
             self.target_temp = self.total_expansion = 0.0
             for heater in heaters:

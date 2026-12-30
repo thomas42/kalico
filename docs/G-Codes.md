@@ -1739,13 +1739,69 @@ The following commands are available when a
 is enabled.
 
 #### PROBE_EDDY_CURRENT_CALIBRATE
-`PROBE_EDDY_CURRENT_CALIBRATE CHIP=<config_name> [PROBE=<name>]`:
+`PROBE_EDDY_CURRENT_CALIBRATE CHIP=<config_name> [PROBE=<name>] [MANUAL_METHOD=manual|tap]`
 This starts a tool that calibrates the sensor resonance frequencies to corresponding Z
 heights. The tool will take a couple of minutes to complete. After
 completion, use the SAVE_CONFIG command to store the results in the
-printer.cfg file. The reference probe defaults to `manual`; use `PROBE` to
+printer.cfg file. The reference probe defaults to `manual`. Use `PROBE` to
 select another probe. A linked [temperature_probe](#temperature_probe)
 also records the coil temperature during the height sweep.
+After calibrating Tap, `MANUAL_METHOD=tap` uses that chip's nozzle
+contact as the height reference and **starts the sweep automatically**.
+Check the full travel from the nozzle to the coil position first.
+
+#### PROBE_EDDY_CURRENT_TAP_CALIBRATE
+
+`PROBE_EDDY_CURRENT_TAP_CALIBRATE [CHIP=<config_name>] [TAP=guess|refine|verify]`
+reports the main calibration and last Tap result without moving when
+`TAP` is omitted. Select the chip explicitly for a non-default probe.
+
+[Eddy Tap](https://www.klipper3d.org/Eddy_Probe.html#tap-probing-method)
+detects nozzle contact from the change in frequency slope on the LDC1612
+MCU. During lift, Kalico fits the contact point from raw frequency and
+stepper history. This does not require the drift correction. Tap uses
+400 samples/s and restores the normal 250 samples/s afterward. Configured
+LDC1612 amplitude errors still abort a Tap.
+
+**Every calibration stage below presses the nozzle against the bed.**
+Use matching Kalico firmware with analog trigger support on the sensor
+MCU. Complete the ordinary Eddy height calibration and save it first.
+The Z travel limit must allow motion below the nominal bed plane.
+Check that the nozzle reaches the surface before any mechanical stop.
+Home XYZ, clear the mesh and old live Z adjustments, and position both the
+clean nozzle and the coil over the sheet near the center. Keep the nozzle
+cool enough for the coating. Verify **3–10 mm of actual clearance** before
+each stage. Kalico checks nominal Z in the range 3–20 mm. It cannot verify
+the physical gap. A low threshold may stop in midair. A high threshold can
+miss contact and damage the bed. Supervise each step and be ready to
+stop the printer immediately.
+
+1. `PROBE_EDDY_CURRENT_TAP_CALIBRATE TAP=guess` estimates a threshold
+   from the height curve and performs one contact.
+2. After a successful contact, `PROBE_EDDY_CURRENT_TAP_CALIBRATE TAP=refine`
+   estimates a threshold from the measured change in slope and tries it once.
+3. `PROBE_EDDY_CURRENT_TAP_CALIBRATE TAP=verify` checks five contacts.
+   Only a successful series stages `tap_threshold` for saving.
+4. Inspect the results, then use `SAVE_CONFIG` to persist and restart.
+   Home again before probing.
+
+#### Using Eddy Tap
+
+* `PROBE METHOD=tap [TAP_THRESHOLD=<Hz/mm>] [HOME=Z]` probes at the
+  nozzle XY position. A threshold override applies to this command only.
+  Defaults are one sample, 5 mm/s descent and lift, 4 mm retract and
+  0.1 mm sample tolerance. Each contact includes a lift. Leave room for it.
+* `PROBE_ACCURACY METHOD=tap SAMPLES=5` measures repeatability without
+  changing the Z reference. Keep the nozzle clean between contacts.
+* `PROBE METHOD=tap HOME=Z` uses the fitted contact as the new Z reference
+  after lifting. Ordinary `G28` still uses the configured endstop. Do the
+  final Z homing and leveling **before** setting the Tap reference.
+  For a following contactless `BED_MESH_CALIBRATE METHOD=rapid_scan`,
+  set `zero_reference_position` to the same physical bed point. A mesh
+  using `METHOD=tap` instead makes physical contact at every point.
+* `Z_OFFSET_APPLY_PROBE METHOD=tap` stages a fine adjustment from the
+  current live Z offset for `tap_z_offset`. Only use an adjustment made
+  against a verified Tap reference. Check it before `SAVE_CONFIG`.
 
 #### LDC_CALIBRATE_DRIVE_CURRENT
 `LDC_CALIBRATE_DRIVE_CURRENT CHIP=<config_name>` This tool will
@@ -1760,10 +1816,13 @@ printer.cfg config file.
 
 #### TEMPERATURE_PROBE_CALIBRATE
 
-`TEMPERATURE_PROBE_CALIBRATE PROBE=<name> TARGET=<coil_temp> [STEP=2]`
+`TEMPERATURE_PROBE_CALIBRATE PROBE=<name> TARGET=<coil_temp> [STEP=2] [MANUAL_METHOD=manual|tap]`
 fits the temperature drift of a [configured coil](Config_Reference.md#temperature_probe).
-The procedure uses Kalico's manual nozzle reference. It supports
-`MANUAL_METHOD=manual` only. Keep the printer under supervision throughout.
+Paper tests are the default. With [calibrated Tap](#probe_eddy_current_tap_calibrate),
+`MANUAL_METHOD=tap` replaces **each** paper test with an automatic nozzle
+contact, including the first one. Each temperature step or
+`TEMPERATURE_PROBE_NEXT` can start motion without an acceptance prompt.
+Keep the printer under supervision throughout.
 
 1. With the sensor linked, run `PROBE_EDDY_CURRENT_CALIBRATE CHIP=<name> PROBE=manual`
    and `SAVE_CONFIG`. This associates the height curve with a coil temperature.
@@ -1776,7 +1835,7 @@ The procedure uses Kalico's manual nozzle reference. It supports
    4.05 mm. After the first sweep, start bed heating manually if
    `calibration_bed_temp` is unset. Leave the axes in place while waiting.
 4. At each `STEP` increase (minimum 1 °C) or at the target, the nozzle
-   returns for another paper test. During a temperature wait use
+   returns for another reference measurement. During a temperature wait use
    `TEMPERATURE_PROBE_NEXT` to sample early or `TEMPERATURE_PROBE_COMPLETE`
    to finish. A fit needs at least three distinct temperatures.
 5. After a successful fit, run `SAVE_CONFIG` to activate it on restart.

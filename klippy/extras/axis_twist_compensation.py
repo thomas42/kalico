@@ -485,6 +485,8 @@ class AxisTwistCompensation:
         return compensation.mesh.calc_z(pos[0] + x_offset, pos[1] + y_offset)
 
     def cmd_CALIBRATE(self, gcmd):
+        if gcmd.get("METHOD", "").lower() == "tap":
+            raise gcmd.error("Use MANUAL_METHOD=tap for the nozzle reference")
         if any(
             key in gcmd.get_command_parameters()
             for key in ("AXIS", "SAMPLE_COUNT")
@@ -506,6 +508,15 @@ class AxisTwistCompensation:
         )
         if reference is selected:
             raise gcmd.error("Compensation probe cannot reference itself")
+        # Keep the reference named "manual" when building the second pass.
+        if (
+            reference.probe_name == "manual"
+            and gcmd.get("MANUAL_METHOD", "manual").lower() == "tap"
+        ):
+            tap = probe_module.get_tap_probe(
+                self.probe_list.get_default_probe(), gcmd
+            )
+            tap.check_options(gcmd)
         calibration.start(gcmd, reference)
 
 

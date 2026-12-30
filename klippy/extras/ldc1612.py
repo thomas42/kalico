@@ -7,11 +7,12 @@ import logging
 
 from klippy.printer import SubsystemComponentCollection
 
-from . import bulk_sensor, bus
+from . import bulk_sensor, bus, trigger_analog
 
 MIN_MSG_TIME = 0.100
 
 BATCH_UPDATES = 0.100
+NORMAL_SAMPLE_RATE = 250
 
 LDC1612_ADDR = 0x2A
 
@@ -33,6 +34,9 @@ REG_MUX_CONFIG = 0x1B
 REG_DRIVE_CURRENT0 = 0x1E
 REG_MANUFACTURER_ID = 0x7E
 REG_DEVICE_ID = 0x7F
+
+CONFIG_ACTIVE = 0x001 | (1 << 12) | (1 << 10) | (1 << 9)
+CONFIG_SLEEP_MODE_EN = 1 << 13
 
 ERR2OUT_UR = 0x10  # Under-range
 ERR2OUT_OR = 0x08  # Over-range
@@ -99,7 +103,10 @@ class LDC1612:
         self.printer = config.get_printer()
         self.calibration = calibration
         self.dccal = DriveCurrentCalibrate(config, self)
-        self.data_rate = 250
+        self.data_rate = NORMAL_SAMPLE_RATE
+        self._tap_trigger = None
+        self._tap_clients = set()
+        self._sampling_lock = self.printer.get_reactor().mutex()
         # Setup mcu sensor_ldc1612 bulk query code
         self.i2c = bus.MCU_I2C_from_config(
             config, default_addr=LDC1612_ADDR, default_speed=400000
@@ -200,6 +207,51 @@ class LDC1612:
     def get_sample_rate(self):
         return self.data_rate
 
+    def setup_tap(self, dispatch):
+        self._tap_trigger = trigger_analog.LDC1612TapTrigger(self, dispatch)
+        return self._tap_trigger
+
+    def get_tap_sample_rate(self):
+        return trigger_analog.TAP_SAMPLE_RATE
+
+    def is_tap_sampling(self):
+        return (
+            bool(self._tap_clients)
+            and self.data_rate == self.get_tap_sample_rate()
+        )
+
+    def add_tap_client(self, cb):
+        if self._tap_trigger is None:
+            raise self.printer.command_error("Eddy Tap is not configured")
+        self._tap_trigger.require_support()
+
+        def forward(msg):
+            if forward not in self._tap_clients:
+                return False
+            if cb(msg) and forward in self._tap_clients:
+                return True
+            self._tap_clients.discard(forward)
+            return False
+
+        def cancel():
+            with self._sampling_lock:
+                if forward not in self._tap_clients:
+                    return
+                self._tap_clients.remove(forward)
+                if not self._tap_clients and self.batch_bulk.is_started:
+                    self._change_sample_rate(NORMAL_SAMPLE_RATE)
+
+        with self._sampling_lock:
+            if self.batch_bulk.is_started:
+                self._change_sample_rate(self.get_tap_sample_rate())
+            self._tap_clients.add(forward)
+        try:
+            self.batch_bulk.add_client(forward)
+        except Exception:
+            self._tap_clients.discard(forward)
+            raise
+        return cancel
+
     # Homing
     def check_home_frequency(self, freq):
         # A zero threshold disables homing. Readings are 28-bit, strictly
@@ -223,12 +275,14 @@ class LDC1612:
         return self.mcu.clock_to_print_time(tclock)
 
     # Measurement decoding
-    def _convert_samples(self, samples):
+    def _convert_samples(self, samples, tap=False):
         freq_conv = self.freq_conv
         count = 0
         for ptime, val in samples:
             mv = val & 0x0FFFFFFF
-            if mv != val:
+            if mv != val or (
+                tap and not 1 <= mv <= trigger_analog.MAX_VALID_RAW_VALUE
+            ):
                 self.last_error_count += 1
                 continue
             samples[count] = (round(ptime, 6), round(freq_conv * mv, 3), 999.9)
@@ -236,7 +290,37 @@ class LDC1612:
         del samples[count:]
 
     # Start, stop, and process message batches
+    def _set_sample_rate(self, rate):
+        self.data_rate = rate
+        rcount0 = self.clock_freq / (16.0 * rate)
+        self.set_reg(REG_RCOUNT0, int(rcount0 + 0.5))
+        self.ffreader.clock_sync.chip_clock_smooth = rate * BATCH_UPDATES * 2
+
+    def _start_sampling(self):
+        rest_ticks = self.mcu.seconds_to_clock(0.5 / self.data_rate)
+        self.query_ldc1612_cmd.send([self.oid, rest_ticks])
+        self.ffreader.note_start()
+        self.last_error_count = 0
+
+    def _stop_sampling(self):
+        self.query_ldc1612_cmd.send_wait_ack([self.oid, 0])
+        self.ffreader.note_end()
+
+    def _change_sample_rate(self, rate):
+        if rate == self.data_rate:
+            return
+        self._stop_sampling()
+        # Sleep discards the previous conversion before RCOUNT changes.
+        self.set_reg(REG_CONFIG, CONFIG_ACTIVE | CONFIG_SLEEP_MODE_EN)
+        self._set_sample_rate(rate)
+        self.set_reg(REG_CONFIG, CONFIG_ACTIVE)
+        self._start_sampling()
+
     def _start_measurements(self):
+        with self._sampling_lock:
+            self._configure_sampling()
+
+    def _configure_sampling(self):
         # In case of miswiring, testing LDC1612 device ID prevents treating
         # noise or wrong signal as a correctly initialized device
         manuf_id = self.read_reg(REG_MANUFACTURER_ID)
@@ -251,8 +335,13 @@ class LDC1612:
                 % (manuf_id, dev_id, LDC1612_MANUF_ID, LDC1612_DEV_ID)
             )
         # Setup chip in requested query rate
-        rcount0 = self.clock_freq / (16.0 * self.data_rate)
-        self.set_reg(REG_RCOUNT0, int(rcount0 + 0.5))
+        rate = (
+            self.get_tap_sample_rate()
+            if self._tap_clients
+            else NORMAL_SAMPLE_RATE
+        )
+        self.set_reg(REG_CONFIG, CONFIG_ACTIVE | CONFIG_SLEEP_MODE_EN)
+        self._set_sample_rate(rate)
         self.set_reg(REG_OFFSET0, 0)
         self.set_reg(
             REG_SETTLECOUNT0, int(SETTLETIME * self.clock_freq / 16.0 + 0.5)
@@ -263,28 +352,31 @@ class LDC1612:
         )
         self.set_reg(REG_ERROR_CONFIG, (error_mask << 11) | 1)
         self.set_reg(REG_MUX_CONFIG, 0x0208 | DEGLITCH)
-        self.set_reg(REG_CONFIG, 0x001 | (1 << 12) | (1 << 10) | (1 << 9))
         self.set_reg(REG_DRIVE_CURRENT0, self.dccal.get_drive_current() << 11)
+        self.set_reg(REG_CONFIG, CONFIG_ACTIVE)
         # Start bulk reading
-        rest_ticks = self.mcu.seconds_to_clock(0.5 / self.data_rate)
-        self.query_ldc1612_cmd.send([self.oid, rest_ticks])
+        self._start_sampling()
         logging.info("LDC1612 starting '%s' measurements", self.name)
-        # Initialize clock tracking
-        self.ffreader.note_start()
-        self.last_error_count = 0
 
     def _finish_measurements(self):
-        # Halt bulk reading
-        self.query_ldc1612_cmd.send_wait_ack([self.oid, 0])
-        self.ffreader.note_end()
+        with self._sampling_lock:
+            self._tap_clients.clear()
+            self._stop_sampling()
         logging.info("LDC1612 finished '%s' measurements", self.name)
 
     def _process_batch(self, eventtime):
-        samples, _ = self.ffreader.pull_samples()
-        self._convert_samples(samples)
-        if not samples:
+        with self._sampling_lock:
+            if not self._tap_clients and self.data_rate != NORMAL_SAMPLE_RATE:
+                self._change_sample_rate(NORMAL_SAMPLE_RATE)
+            tap = self.is_tap_sampling()
+            samples, batch_overflows = self.ffreader.pull_samples()
+        errors_before = self.last_error_count
+        self._convert_samples(samples, tap=tap)
+        if not samples and not (
+            tap and (batch_overflows or self.last_error_count != errors_before)
+        ):
             return {}
-        if self.calibration is not None:
+        if samples and self.calibration is not None:
             self.calibration.apply_calibration(samples)
         return {
             "data": samples,

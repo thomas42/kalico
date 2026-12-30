@@ -9,6 +9,7 @@ import math
 from klippy import gcode, mcu
 
 from . import probe
+from .eddy_tap import EddyTap
 
 
 # Tool for calibrating the sensor Z detection and applying that calibration
@@ -243,9 +244,13 @@ class EddyCalibration:
         self.check_probe_ready(require_temperature=True)
         self.probe_speed = gcmd.get_float("PROBE_SPEED", 5.0, above=0.0)
         self.printer.lookup_object("manual_probe").verify_no_manual_probe()
-        reference = probe.ProbeList.get_list(self.printer).get_command_probe(
-            gcmd, default_probe_name="manual"
-        )
+        if gcmd.get("MANUAL_METHOD", "manual").lower() == "tap":
+            # Use this CHIP even when a different probe is the default.
+            reference = probe.get_tap_probe(self.pprobe, gcmd)
+        else:
+            reference = probe.ProbeList.get_list(
+                self.printer
+            ).get_command_probe(gcmd, default_probe_name="manual")
         offsets = reference.get_offsets()
         position = list(reference.run_probe(gcmd))
         position[0] += offsets[0]
@@ -483,6 +488,13 @@ class PrinterEddyProbe:
             config, self.sensor_helper, self.calibration
         )
         self.calibration.pprobe = probe.PrinterProbe(config, self.probe)
+        if hasattr(self.sensor_helper, "setup_tap"):
+            self.calibration.pprobe.tap_probe = EddyTap(
+                config,
+                self.calibration.pprobe,
+                self.sensor_helper,
+                self.probe._dispatch,
+            )
 
     def register_drift_compensation(self, comp):
         self.calibration.register_drift_compensation(comp)

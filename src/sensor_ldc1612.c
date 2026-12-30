@@ -2,6 +2,7 @@
 //
 // Copyright (C) 2023 Alan.Ma <tech@biqu3d.com>
 // Copyright (C) 2024  Kevin O'Connor <kevin@koconnor.net>
+// Analog trigger integration adapted from Klipper commit 57330fa.
 //
 // This file may be distributed under the terms of the GNU GPLv3 license.
 
@@ -13,6 +14,7 @@
 #include "i2ccmds.h" // i2cdev_oid_lookup
 #include "sched.h" // DECL_TASK
 #include "sensor_bulk.h" // sensor_bulk_report
+#include "trigger_analog.h" // trigger_analog_update
 #include "trsync.h" // trsync_do_trigger
 
 enum {
@@ -27,6 +29,7 @@ struct ldc1612 {
     uint8_t flags;
     struct sensor_bulk sb;
     struct gpio_in intb_pin;
+    struct trigger_analog *ta;
     // homing
     struct trsync *ts;
     uint8_t homing_flags;
@@ -79,6 +82,15 @@ command_config_ldc1612_with_intb(uint32_t *args)
 }
 DECL_COMMAND(command_config_ldc1612_with_intb,
              "config_ldc1612_with_intb oid=%c i2c_oid=%c intb_pin=%c");
+
+void
+command_ldc1612_attach_trigger_analog(uint32_t *args)
+{
+    struct ldc1612 *ld = oid_lookup(args[0], command_config_ldc1612);
+    ld->ta = trigger_analog_oid_lookup(args[1]);
+}
+DECL_COMMAND(command_ldc1612_attach_trigger_analog,
+             "ldc1612_attach_trigger_analog oid=%c trigger_analog_oid=%c");
 
 void
 command_ldc1612_setup_home(uint32_t *args)
@@ -185,6 +197,10 @@ ldc1612_query(struct ldc1612 *ld, uint8_t oid)
                     | ((uint32_t)d[2] << 8)
                     | ((uint32_t)d[3]);
     check_home(ld, data);
+    if (data > 0x0fffffff)
+        trigger_analog_note_error(ld->ta, 0);
+    else
+        trigger_analog_update(ld->ta, data);
 
     // Flush local buffer if needed
     if (ld->sb.data_count + BYTES_PER_SAMPLE > ARRAY_SIZE(ld->sb.data))
