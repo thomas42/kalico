@@ -158,6 +158,45 @@ def test_first_tap_stream_wakes_at_new_rate_before_polling(sensor):
     ]
 
 
+@pytest.mark.parametrize("overflows", [0, 1])
+def test_tap_drops_one_leading_zero_only_when_followed_by_data(
+    sensor, overflows
+):
+    sensor.add_tap_client(Mock())
+    sensor.last_error_count = 0
+    sensor.freq_conv = 24_000_000 / (1 << 28)
+    sensor.calibration = None
+    sensor.ffreader.get_total_overflows.return_value = overflows
+    raw = 35_783_936
+    sensor.ffreader.pull_samples.side_effect = [
+        ([], 0),
+        ([(1.0, 0), (1.0025, raw), (1.005, raw)], overflows),
+        ([(1.0075, 0), (1.010, raw)], 0),
+    ]
+    assert sensor._process_batch(1.0) == {}
+    first = sensor._process_batch(1.1)
+    assert first["errors"] == 0
+    assert first["overflows"] == overflows
+    assert [s[0] for s in first["data"]] == [1.0025, 1.005]
+    assert sensor._process_batch(1.2)["errors"] == 1
+
+
+@pytest.mark.parametrize(
+    "values", [(0,), (0, 0, 100), (100, 0), (0x10000000, 100)]
+)
+def test_tap_start_still_rejects_sensor_faults(sensor, values):
+    sensor.add_tap_client(Mock())
+    sensor.last_error_count = 0
+    sensor.freq_conv = 0.125
+    sensor.calibration = None
+    sensor.ffreader.get_total_overflows.return_value = 0
+    sensor.ffreader.pull_samples.return_value = (
+        [(1.0 + i / TAP_SAMPLE_RATE, val) for i, val in enumerate(values)],
+        0,
+    )
+    assert sensor._process_batch(1.1)["errors"] > 0
+
+
 def test_tap_reports_an_all_invalid_batch(sensor):
     sensor.add_tap_client(Mock())
     sensor.last_error_count = 0

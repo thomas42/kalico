@@ -292,6 +292,7 @@ class LDC1612:
     # Start, stop, and process message batches
     def _set_sample_rate(self, rate):
         self.data_rate = rate
+        self._tap_starting = rate == self.get_tap_sample_rate()
         rcount0 = self.clock_freq / (16.0 * rate)
         self.set_reg(REG_RCOUNT0, int(rcount0 + 0.5))
         self.ffreader.clock_sync.chip_clock_smooth = rate * BATCH_UPDATES * 2
@@ -370,11 +371,31 @@ class LDC1612:
                 self._change_sample_rate(NORMAL_SAMPLE_RATE)
             tap = self.is_tap_sampling()
             samples, batch_overflows = self.ffreader.pull_samples()
+            if tap and samples and self._tap_starting:
+                self._tap_starting = False
+                # The Eddy Duo can return an empty register on wake. Only
+                # discard that exact zero before the first valid conversion.
+                if (
+                    len(samples) > 1
+                    and samples[0][1] == 0
+                    and 0 < samples[1][1] <= trigger_analog.MAX_VALID_RAW_VALUE
+                ):
+                    logging.getLogger(__name__).info(
+                        "LDC1612 discarded initial zero before Tap"
+                    )
+                    del samples[0]
         errors_before = self.last_error_count
         self._convert_samples(samples, tap=tap)
-        if not samples and not (
-            tap and (batch_overflows or self.last_error_count != errors_before)
-        ):
+        tap_fault = tap and (
+            batch_overflows or self.last_error_count != errors_before
+        )
+        if tap_fault:
+            logging.getLogger(__name__).warning(
+                "LDC1612 Tap batch: %d invalid samples, %d possible overflows",
+                self.last_error_count - errors_before,
+                batch_overflows,
+            )
+        if not samples and not tap_fault:
             return {}
         if samples and self.calibration is not None:
             self.calibration.apply_calibration(samples)
